@@ -1,202 +1,229 @@
-# High Performance Multithreaded File Transfer Server
+## High Performance Multithreaded File Transfer Server
 
-A Linux-based TCP file transfer server implemented in **C++17** using a fixed-size **thread pool** for concurrent client handling.
+A Linux TCP file transfer server written in **C++17**. It uses a fixed-size **thread pool** to serve many clients concurrently and supports both **buffered I/O** and zero-copy **`sendfile()`** for downloads.
 
-The project demonstrates Linux systems programming, TCP socket programming, multithreading, synchronization, file I/O, CMake, automated testing, performance benchmarking, and Linux `sendfile()`-based file transfer.
-
----
-
-## Project Overview
-
-The server accepts multiple TCP client connections and processes file-transfer requests using a fixed-size worker thread pool.
-
-Instead of creating a new thread for every client, incoming client connections are submitted as tasks to a thread-safe queue. Worker threads retrieve and process these tasks concurrently.
-
-The project focuses on understanding how a multithreaded Linux server can handle multiple file-transfer clients while maintaining controlled resource usage.
-
-### Core Concepts
-
-* C++17
-* Linux/POSIX APIs
-* TCP socket programming
-* Multithreading
-* Thread pools
-* Mutexes
-* Condition variables
-* Producer-consumer synchronization
-* File I/O
-* Buffered file transfer
-* Linux `sendfile()`
-* Zero-copy file transfer
-* CMake
-* CTest
-* Performance benchmarking
-* SHA-256 file integrity verification
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Linux-FCC624?logo=linux&logoColor=black)
+![Build](https://img.shields.io/badge/Build-CMake-064F8C?logo=cmake&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-CTest-green)
 
 ---
 
-## Key Features
+## Table of Contents
 
-* TCP client-server file transfer
-* Concurrent client handling
-* Configurable worker-thread count
-* Fixed-size thread pool
-* Thread-safe task queue
-* Condition-variable based worker synchronization
-* Large-file transfer support
-* Buffered file transfer
-* Linux `sendfile()` file transfer
-* Runtime transfer-mode selection
-* Automated ThreadPool testing
-* CTest integration
-* Benchmark results stored in CSV format
-* File integrity verification using SHA-256
+- [Overview](#-overview)
+- [Features](#-features)
+- [Architecture & Flow Diagrams](#-architecture--flow-diagrams)
+- [Wire Protocol](#-wire-protocol)
+- [Thread Pool Design](#-thread-pool-design)
+- [Transfer Modes](#-transfer-modes)
+- [Project Structure](#-project-structure)
+- [Build](#-build)
+- [Usage](#-usage)
+- [Testing & Integrity Verification](#-testing--integrity-verification)
+- [Benchmarks](#-benchmarks)
+- [Known Limitations](#-known-limitations)
+- [Future Improvements](#-future-improvements)
+- [Author](#-author)
 
 ---
 
-## System Architecture
+## Overview
 
-```text
-                         TCP Client
-                              |
-                              | TCP Connection
-                              v
-                    +-------------------+
-                    |    TCP Server     |
-                    |    accept() loop  |
-                    +---------+---------+
-                              |
-                              | Submit client task
-                              v
-                    +-------------------+
-                    |    Thread Pool    |
-                    |    Task Queue     |
-                    +---------+---------+
-                              |
-                +-------------+-------------+
-                |             |             |
-                v             v             v
-             Worker 1      Worker 2      Worker N
-                |             |             |
-                +-------------+-------------+
-                              |
-                              v
-                       File Transfer
-                              |
-                 +------------+------------+
-                 |                         |
-                 v                         v
-          Buffered I/O              sendfile()
-                                      Linux
-                                    zero-copy
-                 |                         |
-                 +------------+------------+
-                              |
-                              v
-                         TCP Socket
-                              |
-                              v
-                           Client
+Instead of spawning a new thread for every connection, the server accepts clients on the main thread and pushes each connection into a **thread-safe task queue**. A fixed number of **worker threads** pull tasks from that queue and handle the transfer. This keeps resource usage bounded and avoids thread creation overhead.
+
+**Concepts demonstrated:** TCP socket programming · POSIX/Linux APIs · thread pools · mutexes & condition variables · producer-consumer pattern · zero-copy I/O with `sendfile()` · CMake/CTest · concurrent benchmarking · SHA-256 integrity checks.
+
+---
+
+## Features
+
+-  **Download** and  **upload** of files over TCP
+-  **Fixed-size thread pool** with configurable worker count
+-  **Thread-safe task queue** (mutex + condition variable, no busy polling)
+-  **Zero-copy downloads** using Linux `sendfile()` (default)
+-  **Buffered downloads** (`read()` + `send()`), selectable at runtime
+-  **Large-file support** (64-bit file sizes, tested with 100 MB files)
+-  **Client-side timing**: transfer time and throughput (MB/s) printed after every transfer
+-  **Automated ThreadPool test** via CTest
+
+---
+
+## 🗺 Architecture & Flow Diagrams
+
+### 1. System architecture
+
+```mermaid
+flowchart TD
+    C1[Client 1] --> S
+    C2[Client 2] --> S
+    CN[Client N] --> S
+
+    subgraph SERVER[" TCP Server (port 8080) "]
+        S["Main thread<br/>accept() loop"] -->|"enqueue(handleClient)"| Q[("Task Queue<br/>mutex + condition_variable")]
+        Q --> W1[Worker 1]
+        Q --> W2[Worker 2]
+        Q --> WN[Worker N]
+    end
+
+    W1 --> H{Command?}
+    W2 --> H
+    WN --> H
+
+    H -->|DOWNLOAD| D["sendFile()"]
+    H -->|UPLOAD| U["receive and write<br/>received_&lt;name&gt;"]
+
+    D --> M{"TRANSFER_MODE"}
+    M -->|"unset (default)"| Z["sendfile()<br/>zero-copy"]
+    M -->|BUFFERED| B["read() + send()<br/>buffered"]
+
+    Z --> SOCK[(TCP Socket)]
+    B --> SOCK
+    U --> SOCK
+    SOCK --> C1
 ```
 
-### Request Processing Flow
+### 2. Request handling flow (server side)
 
-1. The server creates a TCP listening socket.
-2. The server waits for incoming client connections using `accept()`.
-3. A client connection is submitted to the thread pool.
-4. An available worker thread retrieves the task from the queue.
-5. The worker processes the client's file-transfer request.
-6. File data is transferred using either buffered I/O or Linux `sendfile()`.
-7. The client receives the file.
-8. The connection is completed and the worker becomes available for another task.
+```mermaid
+flowchart TD
+    A([Server starts]) --> B["Create socket<br/>SO_REUSEADDR"]
+    B --> C["bind() to port 8080"]
+    C --> D["listen() backlog = 10"]
+    D --> E["accept() blocks until a client connects"]
+    E --> F["Wrap client socket in a task<br/>threadPool.enqueue()"]
+    F --> E
+    F --> G["Idle worker wakes up<br/>condition_variable notify"]
+    G --> H["handleClient()<br/>read command string"]
+    H --> I{Command}
+    I -->|UPLOAD| J["Read file name + 8-byte size<br/>Receive data in 4 KB chunks"]
+    J --> K["Write to received_&lt;fileName&gt;"]
+    K --> L["Send UPLOAD SUCCESS"]
+    I -->|DOWNLOAD| M["Read file name"]
+    M --> N{"TRANSFER_MODE ==<br/>BUFFERED ?"}
+    N -->|Yes| O["Send 8-byte size<br/>then read/send 4 KB chunks"]
+    N -->|No| P["Send 8-byte size<br/>then sendfile() in 1 MB chunks"]
+    I -->|Other| Q["No response"]
+    L --> R["close client socket"]
+    O --> R
+    P --> R
+    Q --> R
+    R --> S([Worker returns to wait for next task])
+```
+
+### 3. Download sequence
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Server main thread
+    participant Q as Task Queue
+    participant W as Worker thread
+
+    C->>M: TCP connect()
+    M->>M: accept()
+    M->>Q: enqueue(handleClient)
+    Q->>W: wake worker (notify_one)
+    C->>W: "DOWNLOAD" (8-byte length + bytes)
+    C->>W: file name (8-byte length + bytes)
+    W->>W: open file, fstat() for size
+    W->>C: file size (8 bytes, big-endian)
+    loop until all bytes sent
+        W->>C: file data (sendfile or read/send)
+    end
+    W->>C: close()
+    C->>C: write file, print time and MB/s
+```
+
+### 4. Upload sequence
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant W as Worker thread
+
+    C->>W: "UPLOAD" (8-byte length + bytes)
+    C->>W: file name (8-byte length + bytes)
+    C->>W: file size (8 bytes, big-endian)
+    loop until all bytes received
+        C->>W: file data (4 KB chunks)
+        W->>W: write to received_fileName
+    end
+    W->>C: "UPLOAD SUCCESS"
+    C->>C: print time and MB/s
+```
+
+### 5. Thread pool worker lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting: worker created
+    Waiting --> Waiting: queue empty, condition.wait()
+    Waiting --> Dequeue: task available (notify)
+    Dequeue --> Running: lock, pop task, unlock
+    Running --> Waiting: task finished
+    Waiting --> [*]: stop flag set and queue empty
+```
 
 ---
 
-## Thread Pool Design
+## Wire Protocol
 
-The server uses a **fixed-size thread pool** rather than creating a new thread for every incoming connection.
-
-The thread pool consists of:
-
-* A fixed number of worker threads
-* A shared task queue
-* A mutex protecting the queue
-* A condition variable used to notify waiting workers
-
-### Worker lifecycle
+All integers are **64-bit, big-endian** (network byte order, via `htobe64` / `be64toh`). Strings are **length-prefixed**.
 
 ```text
-Worker Thread
-     |
-     v
-Wait for task
-     |
-     v
-Condition variable
-     |
-     v
-Task available
-     |
-     v
-Remove task from queue
-     |
-     v
-Process client
-     |
-     v
-Return to waiting state
+String  =  [ 8-byte length ][ N bytes of data ]
 ```
 
-This approach avoids repeatedly creating and destroying threads for each client and provides controlled concurrency.
+| Operation  | Client → Server                                                              | Server → Client                    |
+| ---------- | ---------------------------------------------------------------------------- | ---------------------------------- |
+| `DOWNLOAD` | `String("DOWNLOAD")` · `String(fileName)`                                    | `8-byte fileSize` · raw file bytes |
+| `UPLOAD`   | `String("UPLOAD")` · `String(fileName)` · `8-byte fileSize` · raw file bytes | `"UPLOAD SUCCESS"` (plain text)    |
+
+Each connection handles **one request**, then the server closes the socket.
 
 ---
 
-## File Transfer Modes
+## 🧵 Thread Pool Design
 
-The server supports two file-transfer approaches.
+The `ThreadPool` class consists of:
 
-### 1. Buffered File Transfer
+- a `vector<thread>` of workers created once at startup
+- a `queue<function<void()>>` of pending tasks
+- a `mutex` protecting the queue
+- a `condition_variable` that wakes workers when work arrives
+- a `stop` flag used for clean shutdown
 
-The traditional approach reads file data into an application buffer and then sends the data through the TCP socket.
+**Producer:** the `accept()` loop calls `enqueue()`, which pushes a task under the lock and calls `notify_one()`.
 
-```text
-Disk
-  |
-  v
-read()
-  |
-  v
-User-space buffer
-  |
-  v
-send()
-  |
-  v
-TCP Socket
+**Consumers:** each worker waits on the condition variable, pops a task, releases the lock, and *then* runs the task, so the lock is never held during a file transfer.
+
+**Shutdown:** the destructor sets `stop`, calls `notify_all()`, and joins every worker. Workers drain remaining tasks before exiting.
+
+---
+
+## Transfer Modes
+
+Download mode is selected at runtime with the `TRANSFER_MODE` environment variable on the **server**.
+
+| Mode                      | How to select               | Data path                                                  |
+| ------------------------- | --------------------------- | ---------------------------------------------------------- |
+| **Zero-copy** *(default)* | leave `TRANSFER_MODE` unset | Disk → kernel → socket via `sendfile()` (1 MB chunks)      |
+| **Buffered**              | `TRANSFER_MODE=BUFFERED`    | Disk → user buffer (`read`) → socket (`send`), 4 KB chunks |
+
+```mermaid
+flowchart LR
+    subgraph Buffered
+        direction LR
+        D1[(Disk)] -->|read| U1[User-space buffer] -->|send| S1[(Socket)]
+    end
+    subgraph ZeroCopy["Zero-copy (sendfile)"]
+        direction LR
+        D2[(Disk)] -->|"sendfile() in kernel"| S2[(Socket)]
+    end
 ```
 
-This approach provides a straightforward implementation and makes the data flow explicit.
-
-### 2. Linux `sendfile()`
-
-The project also supports Linux `sendfile()` for file transmission.
-
-```text
-Disk
-  |
-  v
-sendfile()
-  |
-  v
-TCP Socket
-  |
-  v
-Client
-```
-
-`sendfile()` allows the kernel to transfer file data directly between the file descriptor and socket, reducing unnecessary application-level data copying.
-
-This is useful for understanding **zero-copy-oriented I/O and Linux performance optimization**.
+`sendfile()` lets the kernel move data straight from the file descriptor to the socket, avoiding an extra copy through user space.
 
 ---
 
@@ -204,106 +231,63 @@ This is useful for understanding **zero-copy-oriented I/O and Linux performance 
 
 ```text
 High_performance_multithreaded_file_transfer_server/
-│
 ├── CMakeLists.txt
 ├── README.md
-│
+├── sample.txt                  # small file for quick upload tests
 ├── docs/
 │   └── benchmarks/
-│       └── results.csv
-│
+│       └── results.csv         # concurrent transfer benchmark data
 ├── include/
 │   ├── TCPClient.h
 │   ├── TCPServer.h
 │   └── ThreadPool.h
-│
 ├── src/
-│   ├── TCPClient.cpp
-│   ├── TCPServer.cpp
-│   ├── ThreadPool.cpp
-│   ├── main.cpp
-│   └── server_main.cpp
-│
+│   ├── TCPClient.cpp           # client: connect, upload, download, timing
+│   ├── TCPServer.cpp           # server: socket setup, accept loop, transfers
+│   ├── ThreadPool.cpp          # worker threads + task queue
+│   ├── main.cpp                # client entry point
+│   └── server_main.cpp         # server entry point
 └── tests/
-    └── test_threadpool.cpp
+    └── test_threadpool.cpp     # CTest unit test
 ```
 
-### Main Components
-
-| Component             | Responsibility                                                                   |
-| --------------------- | -------------------------------------------------------------------------------- |
-| `TCPServer`           | Creates the listening socket, accepts clients and handles file-transfer requests |
-| `TCPClient`           | Connects to the server and requests/downloads files                              |
-| `ThreadPool`          | Manages worker threads and the shared task queue                                 |
-| `server_main.cpp`     | Server application entry point                                                   |
-| `main.cpp`            | Client application entry point                                                   |
-| `test_threadpool.cpp` | Automated ThreadPool test                                                        |
-| `results.csv`         | Concurrent-transfer benchmark results                                            |
+| Component         | Responsibility                                                         |
+| ----------------- | ---------------------------------------------------------------------- |
+| `TCPServer`       | Listening socket, accept loop, command handling, send/receive of files |
+| `TCPClient`       | Connects to the server, uploads or downloads files, reports throughput |
+| `ThreadPool`      | Fixed worker threads, thread-safe task queue                           |
+| `server_main.cpp` | Parses thread count, starts the server on port 8080                    |
+| `main.cpp`        | Parses `upload` / `download` commands                                  |
 
 ---
 
-## Requirements
+## Build
 
-* Linux environment
-* C++17 compatible compiler
-* CMake
-* POSIX/Linux socket APIs
-* pthread support
-
-The project can be built and executed in a Linux environment such as **GitHub Codespaces**.
-
----
-
-## Build Instructions
-
-Clone the repository and enter the project directory:
+**Requirements:** Linux, a C++17 compiler (GCC / Clang), CMake ≥ 3.16, pthread support. Works well in GitHub Codespaces.
 
 ```bash
 git clone https://github.com/Prag-git-cmd/High_performance_multithreaded_file_transfer_server.git
-
 cd High_performance_multithreaded_file_transfer_server
-```
 
-Create the build directory:
-
-```bash
-mkdir -p build
-cd build
-```
-
-Configure the project:
-
-```bash
+mkdir -p build && cd build
 cmake ..
-```
-
-Build the project:
-
-```bash
 cmake --build .
 ```
 
-The build produces the server, client, and test executable.
+This produces three executables: `server`, `client`, and `test_threadpool`.
 
 ---
 
-## Running the Server
+##  Usage
+
+### Start the server
 
 From the `build` directory:
 
 ```bash
-./server
+./server          # default: 3 worker threads
+./server 8        # custom: 8 worker threads
 ```
-
-The server uses a default worker-thread configuration.
-
-A custom number of worker threads can also be provided:
-
-```bash
-./server 3
-```
-
-For example:
 
 ```text
 Starting server with 3 worker threads
@@ -312,19 +296,29 @@ Socket bound to port 8080
 Server is listening...
 ```
 
----
+Choose the download mode:
 
-## Running the Client
+```bash
+./server 4                          # zero-copy sendfile() (default)
+TRANSFER_MODE=BUFFERED ./server 4   # buffered read()/send()
+```
 
-From the `build` directory, the client can request a file from the server.
+### Use the client
 
-Example:
+```bash
+# Download a file from the server
+./client download <remote_file> <output_file>
+
+# Upload a file to the server
+./client upload <file>
+```
+
+Examples:
 
 ```bash
 ./client download ../large_file.bin downloaded_test.bin
+./client upload ../sample.txt
 ```
-
-Example output:
 
 ```text
 Connected to server
@@ -333,230 +327,108 @@ Transfer time: 0.806 seconds
 Throughput: 124.069 MB/s
 ```
 
-The exact throughput can vary depending on the execution environment and system load.
+>  Uploaded files are saved on the server as `received_<fileName>` in the server's working directory. Download paths are resolved relative to the server's working directory.
+
+### Generate a large test file
+
+```bash
+dd if=/dev/urandom of=large_file.bin bs=1M count=100
+```
 
 ---
 
-## Testing
+##  Testing & Integrity Verification
 
-The project uses **CTest** for automated testing.
-
-After building:
+### Unit test
 
 ```bash
+cd build
 ctest --output-on-failure
 ```
 
-Current test coverage includes the ThreadPool implementation.
-
-Example result:
+`ThreadPoolTest` enqueues 100 tasks onto a 4-thread pool and verifies that every task completed once the pool is destroyed.
 
 ```text
-Test project .../build
-    Start 1: ThreadPoolTest
 1/1 Test #1: ThreadPoolTest ............ Passed
-
 100% tests passed, 0 tests failed out of 1
 ```
 
----
+### File integrity
 
-## File Integrity Verification
-
-Transferred files were validated using SHA-256 checksums and direct file comparison during testing.
-
-Example:
+Transferred files were verified against the originals:
 
 ```bash
 sha256sum large_file.bin downloaded_test.bin
-```
-
-Matching SHA-256 hashes confirm that the transferred file contents are identical.
-
-The files were also validated using:
-
-```bash
 cmp large_file.bin downloaded_test.bin
 ```
 
-This provides an additional check that the transferred data matches the original file.
+Identical hashes and a silent `cmp` confirm a bit-for-bit match.
+
+### Concurrent clients
+
+Run several downloads in parallel to see the pool at work:
+
+```bash
+for i in 1 2 3 4; do
+  ./client download ../large_file.bin downloaded_$i.bin &
+done
+wait
+```
 
 ---
 
-## Performance Benchmarking
+##  Benchmarks
 
-The project includes concurrent file-transfer benchmark results in:
-
-```text
-docs/benchmarks/results.csv
-```
-
-The benchmark records the number of concurrent clients, total data transferred, total transfer time, and aggregate throughput.
-
-### Recorded Results
+Results are stored in [`docs/benchmarks/results.csv`](docs/benchmarks/results.csv). Each client downloads the same 100 MB file.
 
 | Clients | Total Data (MB) | Total Time (s) | Aggregate Throughput (MB/s) |
 | ------: | --------------: | -------------: | --------------------------: |
-|       1 |             100 |           0.76 |                      131.58 |
-|       3 |             300 |           1.98 |                      151.52 |
-|       5 |             500 |           4.12 |                      121.36 |
+|       1 |             100 |          0.760 |                      131.58 |
+|       3 |             300 |          1.980 |                      151.52 |
 |       4 |             400 |          1.641 |                      243.75 |
+|       5 |             500 |          4.120 |                      121.36 |
+|       8 |             800 |          4.085 |                      195.84 |
 
-These measurements are environment-dependent and are intended primarily to demonstrate the server's concurrent-transfer behavior.
-
----
-
-## Concurrent Client Testing
-
-The server was tested with multiple simultaneous clients transferring the same large test file.
-
-The tests demonstrated that:
-
-* Multiple clients can be served concurrently.
-* Work is distributed among the configured worker threads.
-* The server continues processing transfers while other workers handle additional clients.
-* Downloaded files were verified against the original file using SHA-256 and file comparison.
-* Aggregate throughput varies with the number of concurrent clients and the execution environment.
+> Numbers depend on the environment (CPU, disk, container limits, background load, worker-thread count) and are meant to illustrate concurrent behavior, not to serve as absolute performance claims.
 
 ---
 
-## Technical Highlights
+##  Known Limitations
 
-### Thread-safe producer-consumer model
+This is a learning / portfolio project. Current limitations:
 
-The server uses a shared task queue protected by synchronization primitives.
-
-The producer side accepts client connections and adds work to the queue, while worker threads consume and execute queued tasks.
-
-### Condition variables
-
-Worker threads wait efficiently when there is no available work instead of continuously polling the queue.
-
-### Fixed-size thread pool
-
-The number of worker threads is configurable, providing controlled concurrency without creating an unbounded number of threads.
-
-### Linux system programming
-
-The project uses Linux/POSIX functionality including:
-
-* TCP sockets
-* File descriptors
-* File I/O
-* Threads
-* Mutexes
-* Condition variables
-* `sendfile()`
-
-### Zero-copy-oriented file transfer
-
-Linux `sendfile()` is used as an alternative file-transfer mechanism to reduce unnecessary user-space buffering and copying.
-
-### CMake and CTest
-
-The project uses CMake for build configuration and CTest for automated test execution.
+- Server port (`8080`) and client target (`127.0.0.1:8080`) are **hardcoded**
+- **No authentication or encryption** (plain TCP)
+- **No file name sanitization**: paths from clients are used as-is, so don't expose the server to untrusted networks
+- Uploads always use **buffered I/O** (`sendfile()` applies to downloads only)
+- One request per connection; no resume, retry, or timeout handling
+- The server runs an infinite `accept()` loop with **no graceful shutdown** or signal handling
+- Integrity checking (SHA-256) is done manually, not as part of the protocol
 
 ---
 
-## Performance Considerations
+##  Future Improvements
 
-The project explores several systems-level performance considerations:
-
-* Thread creation overhead
-* Worker-thread reuse
-* Synchronization overhead
-* File I/O
-* Socket I/O
-* Buffered versus `sendfile()` transfer
-* Concurrent client handling
-* Aggregate throughput
-
-The benchmark results provide a basis for comparing server behavior under different client loads.
+- [ ] Configurable port, host, and file directory via CLI flags
+- [ ] Path sanitization and a dedicated storage directory
+- [ ] Graceful shutdown with signal handling
+- [ ] Built-in checksum verification in the protocol
+- [ ] Connection timeouts and transfer resume
+- [ ] Structured logging and per-client metrics
+- [ ] `epoll`-based event loop
+- [ ] TLS-secured transfers
+- [ ] Automated benchmark script
+- [ ] Integration tests for upload/download round trips
 
 ---
 
-## Technologies Used
+##  Author
 
-**Programming Language**
-
-* C++17
-
-**Operating System / APIs**
-
-* Linux
-* POSIX APIs
-* TCP/IP sockets
-* pthreads
-* Linux `sendfile()`
-
-**Concurrency**
-
-* Multithreading
-* Thread pool
-* Mutex
-* Condition variable
-* Thread-safe task queue
-
-**Build & Testing**
-
-* CMake
-* CTest
-
-**Benchmarking & Validation**
-
-* CSV benchmark data
-* SHA-256
-* `cmp`
-
----
-
-## Future Improvements
-
-Potential future extensions include:
-
-* Transfer rate limiting
-* Connection timeout handling
-* More comprehensive request/response protocol
-* Graceful server shutdown and signal handling
-* Per-client performance metrics
-* Structured logging
-* Improved error recovery and retry mechanisms
-* Automated benchmark execution
-* CPU and memory profiling
-* Linux `epoll`-based event handling
-* TLS-secured file transfer
-
-These are potential extensions and are not currently part of the implemented feature set.
-
----
-
-## Learning Outcomes
-
-This project provided practical experience with:
-
-* Linux systems programming
-* C++ multithreading
-* Thread-pool architecture
-* TCP socket programming
-* Synchronization primitives
-* Producer-consumer design
-* File descriptor based I/O
-* Linux `sendfile()`
-* CMake-based project organization
-* Automated testing with CTest
-* Concurrent performance benchmarking
-* Debugging and validating multithreaded applications
-
----
-
-## Author
-
-**Pragyanshree Sahoo**
-
+**SIDHESWAR SAHOO**
 Embedded Linux / C++ Software Engineering
 
 ---
 
 ## License
 
-This project is intended for systems programming, learning, experimentation, and portfolio purposes.
+Intended for systems programming, learning, experimentation, and portfolio use. Add a `LICENSE` file (e.g. [MIT](https://choosealicense.com/licenses/mit/)) if you want to define reuse terms.
