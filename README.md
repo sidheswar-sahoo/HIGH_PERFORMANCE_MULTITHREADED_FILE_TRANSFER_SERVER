@@ -429,6 +429,3 @@ Embedded Linux / C++ Software Engineering
 
 ---
 
-## License
-
-Intended for systems programming, learning, experimentation, and portfolio use. Add a `LICENSE` file (e.g. [MIT](https://choosealicense.com/licenses/mit/)) if you want to define reuse terms.
