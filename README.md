@@ -425,7 +425,7 @@ This is a learning / portfolio project. Current limitations:
 ##  Author
 
 **SIDHESWAR SAHOO**
-Embedded Linux / C++ 
+-Embedded Linux / C++ 
 
 ---
 
